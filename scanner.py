@@ -27,6 +27,10 @@ CHUNK_SIZE = 80                    # 每批下載數量，避免觸發 Yahoo 限
 DOCS_DIR = "docs"
 CACHE_CSV = os.path.join(DOCS_DIR, "ggt_tickers.csv")
 
+# 可選：在 GitHub Actions Secrets / Variables 設定 CCASS_CSV_URL，或直接填入你的 CCASS CSV Raw 網址
+# 例如: "https://raw.githubusercontent.com/gtong814/你的CCASS儲存庫/main/data/ccass_latest.csv"
+CCASS_CSV_URL = os.environ.get("CCASS_CSV_URL", "").strip()
+
 PARAMS = {
     "box_window": 50,              # Stage 2 水平箱體突破天數
     "vol_mult_breakout": 1.5,      # 突破量比門檻（相對 50 日均量）
@@ -203,6 +207,47 @@ def get_ggt_stock_map() -> tuple[dict[str, str], str]:
     return FALLBACK_GGT.copy(), "內建核心兜底"
 
 
+def fetch_ccass_hidden_accumulation(csv_url: str) -> tuple[dict[str, str], str]:
+    """讀取 CCASS 輸出 CSV，找出包含「隱蔽吸籌」標籤的標的並統一轉為 .HK 格式"""
+    if not csv_url:
+        return {}, "未設定 CCASS 來源"
+    try:
+        if csv_url.startswith(("http://", "https://")):
+            resp = requests.get(csv_url, headers=HEADERS, timeout=20)
+            resp.raise_for_status()
+            df_c = pd.read_csv(io.BytesIO(resp.content), dtype=str)
+        else:
+            if not os.path.exists(csv_url):
+                return {}, f"找不到檔案: {csv_url}"
+            df_c = pd.read_csv(csv_url, dtype=str)
+
+        if df_c.empty:
+            return {}, "CCASS CSV 為空"
+
+        code_col = next(
+            (c for c in df_c.columns if any(k in str(c).lower() for k in ["ticker", "code", "代號", "股票"])),
+            df_c.columns[0],
+        )
+        sig_col = next(
+            (c for c in df_c.columns if any(k in str(c).lower() for k in ["signal", "tag", "異動", "訊號", "標籤"])),
+            None,
+        )
+
+        ccass_map: dict[str, str] = {}
+        for _, row in df_c.iterrows():
+            row_text = str(row[sig_col]) if sig_col else " ".join(row.fillna("").astype(str))
+            if "隱蔽吸籌" in row_text:
+                yf_code, _ = to_yf_hk_ticker(row[code_col])
+                if yf_code:
+                    ccass_map[yf_code] = row_text.strip()
+
+        print(f"[CCASS] 已載入 {len(ccass_map)} 隻「隱蔽吸籌」標的。")
+        return ccass_map, f"已同步 ({len(ccass_map)} 隻隱蔽吸籌)"
+    except Exception as e:
+        print(f"[警告] CCASS 隱蔽吸籌名單讀取失敗: {e}")
+        return {}, "CCASS 讀取失敗"
+
+
 # ==========================================
 # 3. 批量行情下載與指標計算
 # ==========================================
@@ -340,7 +385,6 @@ def detect_island_reversal(df: pd.DataFrame, max_span: int = 10) -> str | None:
     """偵測近 2 個交易日內形成的頂部島形反轉"""
     n = len(df)
     for d in (n - 1, n - 2):
-        # 嚴格向下跳空缺口
         if not (df["High"].iloc[d] < df["Low"].iloc[d - 1]):
             continue
         down_high = df["High"].iloc[d]
@@ -349,7 +393,6 @@ def detect_island_reversal(df: pd.DataFrame, max_span: int = 10) -> str | None:
             u = d - span
             if u <= 60:
                 break
-            # 前方存在嚴格向上跳空缺口
             if not (df["Low"].iloc[u] > df["High"].iloc[u - 1]):
                 continue
 
@@ -359,7 +402,6 @@ def detect_island_reversal(df: pd.DataFrame, max_span: int = 10) -> str | None:
             island_max_high = island_slice["High"].max()
             ref_high_60 = df["High_60"].iloc[d - 1]
 
-            # 孤島期間所有低點皆懸空於左右兩側缺口之上，且位於 60 日高位區
             if (
                 island_min_low > up_prev_high
                 and island_min_low > down_high
@@ -373,7 +415,6 @@ def detect_stage3_signals(df: pd.DataFrame, p: dict) -> dict | None:
     """偵測高位劣質收盤、50MA 反覆穿插、島形反轉與 Stage 3B 預警"""
     latest, prev = df.iloc[-1], df.iloc[-2]
 
-    # 前置過濾：排除已深陷第四階段的老弱股（近 80 日曾站上 200MA 且現價未深跌破 200MA）
     had_stage2_context = (df["Close"].iloc[-80:] > df["MA200"].iloc[-80:] * 1.03).any()
     not_deep_stage4 = latest["Close"] >= latest["MA200"] * 0.94
     if not (had_stage2_context and not_deep_stage4):
@@ -488,6 +529,7 @@ def tv_url(yf_ticker: str) -> str:
 # ==========================================
 def run_scan() -> dict:
     stock_map, source_name = get_ggt_stock_map()
+    ccass_map, ccass_status = fetch_ccass_hidden_accumulation(CCASS_CSV_URL)
     tickers = list(stock_map.keys())
 
     bench_raw = yf.download(BENCHMARK, period="2y", interval="1d", auto_adjust=True, progress=False)
@@ -505,7 +547,9 @@ def run_scan() -> dict:
     data_map = download_in_chunks(tickers, CHUNK_SIZE)
     print(f"[行情] 成功獲取有效歷史資料：{len(data_map)} 隻。")
 
-    stage2_list, gap_watch_list, stage4b_list, stage3_list, risk_list = [], [], [], [], []
+    stage2_list, gap_watch_list, stage4b_list, stage3_list, risk_list, all_list = (
+        [], [], [], [], [], []
+    )
     liquid_count, above_ma50_count, above_ma200_count = 0, 0, 0
     latest_dates = []
     p = PARAMS
@@ -534,6 +578,8 @@ def run_scan() -> dict:
         is_gap_up = (latest["Low"] > prev["High"]) and (gap_pct >= p["gap_min"])
         turnover_m = safe_num(latest["Avg_Turnover_20"] / 1e6, 1)
         bar_range = max(float(latest["High"] - latest["Low"]), 1e-6)
+        ccass_sig = ccass_map.get(ticker, "")
+        has_ccass = bool(ccass_sig)
 
         # --- 1. Stage 2 突破 ---
         ma150_rising = latest["MA150"] >= df["MA150"].iloc[-21]
@@ -581,6 +627,7 @@ def run_scan() -> dict:
                     if latest["Dist_52W_High"] <= 0.03
                     else f"距前高 {latest['Dist_52W_High']*100:.1f}%"
                 ),
+                "ccass_hidden": has_ccass,
             })
 
         # --- 2. 缺口回調觀察 ---
@@ -597,6 +644,7 @@ def run_scan() -> dict:
                 "mrs": safe_num(latest["MRS"], 1),
                 "turnover_m": turnover_m,
                 "status": "今日巨幅跳空(勿追高,等回踩)",
+                "ccass_hidden": has_ccass,
             })
         else:
             g_info = check_gap_pullback(df, p)
@@ -613,6 +661,7 @@ def run_scan() -> dict:
                     "mrs": safe_num(latest["MRS"], 1),
                     "turnover_m": turnover_m,
                     "status": g_info["status"],
+                    "ccass_hidden": has_ccass,
                 })
 
         # --- 3. 4B- 底部反轉 ---
@@ -646,6 +695,7 @@ def run_scan() -> dict:
                 "stop_ref": safe_num(stop_ref, 2),
                 "target_ref": safe_num(latest["MA200"] * 0.96, 2),
                 "turnover_m": turnover_m,
+                "ccass_hidden": has_ccass,
             })
 
         # --- 4. Stage 3 見頂派發（高位劣質收盤 / 50MA穿插 / 島形反轉 / Stage 3B） ---
@@ -665,6 +715,7 @@ def run_scan() -> dict:
                 "vol_ratio": safe_num(vol_ratio, 2),
                 "turnover_m": turnover_m,
                 "signals": s3_info["signals"],
+                "ccass_hidden": has_ccass,
             })
 
         # --- 5. 50MA 風控 / 止盈（過度延伸 Trimming & 剛跌破 50MA） ---
@@ -714,13 +765,45 @@ def run_scan() -> dict:
                 "vol_ratio": safe_num(vol_ratio, 2),
                 "turnover_m": turnover_m,
                 "signal": " | ".join(alerts),
+                "ccass_hidden": has_ccass,
             })
+
+        # --- 6. 全量港股通總覽 ---
+        atr_val = float(latest["ATR14"]) if pd.notna(latest["ATR14"]) and latest["ATR14"] > 0 else np.nan
+        atr_ext = safe_num((latest["Close"] - latest["MA50"]) / atr_val, 2) if not np.isnan(atr_val) else 0.0
+        if latest["Close"] > latest["MA200"] and latest["MA50"] > latest["MA150"] and ma150_rising:
+            stage_label = "Stage 2 (上升)"
+        elif latest["Close"] < latest["MA200"] and latest["MA50"] < latest["MA200"]:
+            stage_label = "Stage 4 (下降)"
+        else:
+            stage_label = "Stage 1/3 (盤整/過渡)"
+
+        all_list.append({
+            "ticker": ticker,
+            "name": name,
+            "url": tv_url(ticker),
+            "close": safe_num(latest["Close"], 2),
+            "pct_chg": safe_num(latest["Pct_Chg"], 2),
+            "stage": stage_label,
+            "dist_ma50": safe_num(latest["Dist_MA50"] * 100, 1),
+            "atr_ext": atr_ext,
+            "mrs": safe_num(latest["MRS"], 1),
+            "vol_ratio": safe_num(vol_ratio, 2),
+            "turnover_m": turnover_m,
+            "ccass_hidden": has_ccass,
+            "ccass_signal": ccass_sig if has_ccass else "-",
+            "resonance": (
+                "🔥 吸籌+Stage2" if (has_ccass and "Stage 2" in stage_label)
+                else ("👀 吸籌+盤整/築底" if has_ccass else "-")
+            ),
+        })
 
     stage2_list.sort(key=lambda x: x["mrs"], reverse=True)
     gap_watch_list.sort(key=lambda x: x["mrs"], reverse=True)
     stage4b_list.sort(key=lambda x: x["room_200"], reverse=True)
     stage3_list.sort(key=lambda x: (x["severity"], x["vol_ratio"]), reverse=True)
     risk_list.sort(key=lambda x: x["vol_ratio"], reverse=True)
+    all_list.sort(key=lambda x: (1 if x["ccass_hidden"] else 0, x["mrs"]), reverse=True)
 
     hk_now = datetime.now(ZoneInfo("Asia/Hong_Kong")).strftime("%Y-%m-%d %H:%M HKT")
     trade_date = (
@@ -733,6 +816,7 @@ def run_scan() -> dict:
         "updated_at": hk_now,
         "trade_date": trade_date,
         "source_name": source_name,
+        "ccass_status": ccass_status,
         "universe": {
             "total_listed": len(tickers),
             "total_fetched": len(data_map),
@@ -753,6 +837,7 @@ def run_scan() -> dict:
         "stage4b": stage4b_list,
         "stage3": stage3_list,
         "risk": risk_list,
+        "all_stocks": all_list,
     }
 
 
@@ -792,7 +877,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     .tab-btn { background: var(--card); color: var(--muted); border: 1px solid var(--border); padding: 8px 14px; border-radius: 8px; cursor: pointer; font-size: 0.9rem; font-weight: 600; transition: 0.15s; }
     .tab-btn:hover { color: var(--text); border-color: var(--accent); }
     .tab-btn.active { background: #1f2937; color: var(--text); border-color: var(--accent); }
-    .search { background: var(--card); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; width: 250px; font-size: 0.9rem; }
+    .filter-group { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+    .check-label { display: inline-flex; align-items: center; gap: 6px; font-size: 0.86rem; color: var(--warn); cursor: pointer; }
+    .search { background: var(--card); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; width: 260px; font-size: 0.9rem; }
     .table-wrap { background: var(--card); border: 1px solid var(--border); border-radius: 10px; overflow-x: auto; }
     table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
     th, td { padding: 11px 14px; text-align: left; border-bottom: 1px solid var(--border); white-space: nowrap; }
@@ -816,175 +903,254 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
   <div class="toolbar">
     <div class="tabs" id="tabs"></div>
-    <input class="search" id="searchInput" type="text" placeholder="搜尋代碼、名稱或訊號 (如 島形 / 3B)" />
+    <div class="filter-group">
+      <label class="check-label">
+        <input type="checkbox" id="ccassOnly" />
+        僅顯示 CCASS 隱蔽吸籌
+      </label>
+      <input class="search" id="searchInput" type="text" placeholder="搜尋代碼、名稱或訊號 (如 1171 / 島形 / 3B)" />
+    </div>
   </div>
 
   <div class="table-wrap">
-    <table id="dataTable"></table>
+    <table id="dataTable">
+      <thead><tr id="theadRow"></tr></thead>
+      <tbody id="tbodyRows"></tbody>
+    </table>
+    <div class="empty" id="emptyBox" style="display:none;">當日暫無符合條件的標的</div>
   </div>
 
-  <footer>資料來源：港交所/深交所官方港股通名單 & Yahoo Finance ｜ 點擊表頭可排序 ｜ 配色：綠漲紅跌 ｜ 僅供技術面量化復盤參考</footer>
+  <footer>資料來源：港交所/深交所官方港股通名單 &amp; Yahoo Finance ｜ 點擊表頭可排序 ｜ 配色：綠漲紅跌 ｜ 僅供技術面量化復盤參考</footer>
 </div>
 
 <script>
 const DATA = __DATA_JSON__;
 
-const TABS = [
+const TAB_DEFS = [
   { key: "stage2", label: "Stage 2 突破", cols: [
-    ["ticker", "代碼 (TV圖表)"], ["name", "名稱"], ["close", "收盤價"], ["pct_chg", "漲跌幅%"],
-    ["type", "突破類型"], ["vol_ratio", "量比(50MA)"], ["dist_ma50", "距50MA%"],
-    ["mrs", "MRS強度"], ["stoch_k", "StochK"], ["turnover_m", "20日均額(M)"], ["room", "上方空間"]
+    { k: "ticker", t: "代碼 (TV圖表)", link: true },
+    { k: "name", t: "名稱" },
+    { k: "close", t: "收盤價" },
+    { k: "pct_chg", t: "漲跌幅%", chg: true },
+    { k: "type", t: "突破類型" },
+    { k: "vol_ratio", t: "量比(50MA)" },
+    { k: "dist_ma50", t: "距50MA%" },
+    { k: "mrs", t: "MRS強度", chg: true },
+    { k: "stoch_k", t: "StochK" },
+    { k: "turnover_m", t: "20日均額(M)" },
+    { k: "room", t: "上方空間" },
   ]},
   { key: "gap_watch", label: "缺口回調觀察", cols: [
-    ["ticker", "代碼 (TV圖表)"], ["name", "名稱"], ["close", "收盤價"], ["pct_chg", "漲跌幅%"],
-    ["gap_date", "跳空日期"], ["gap_pct", "跳空幅度%"], ["gap_zone", "未補缺口區間"],
-    ["mrs", "MRS強度"], ["turnover_m", "20日均額(M)"], ["status", "追蹤狀態"]
+    { k: "ticker", t: "代碼 (TV圖表)", link: true },
+    { k: "name", t: "名稱" },
+    { k: "close", t: "收盤價" },
+    { k: "pct_chg", t: "漲跌幅%", chg: true },
+    { k: "gap_date", t: "缺口日期" },
+    { k: "gap_pct", t: "缺口%" },
+    { k: "gap_zone", t: "缺口區間" },
+    { k: "mrs", t: "MRS強度", chg: true },
+    { k: "turnover_m", t: "20日均額(M)" },
+    { k: "status", t: "狀態" },
   ]},
-  { key: "stage4b", label: "4B- 底部反轉", cols: [
-    ["ticker", "代碼 (TV圖表)"], ["name", "名稱"], ["close", "收盤價"], ["pct_chg", "漲跌幅%"],
-    ["room_200", "距200MA空間%"], ["dd_52w", "52週回撤%"], ["vol_ratio", "量比(50MA)"],
-    ["stop_ref", "參考止損"], ["target_ref", "近200MA目標"], ["turnover_m", "20日均額(M)"]
+  { key: "stage4b", label: "4B-底部反轉", cols: [
+    { k: "ticker", t: "代碼 (TV圖表)", link: true },
+    { k: "name", t: "名稱" },
+    { k: "close", t: "收盤價" },
+    { k: "pct_chg", t: "漲跌幅%", chg: true },
+    { k: "room_200", t: "距200MA%" },
+    { k: "dd_52w", t: "52週回撤%" },
+    { k: "vol_ratio", t: "量比(50MA)" },
+    { k: "stop_ref", t: "風控參考" },
+    { k: "target_ref", t: "目標參考" },
+    { k: "turnover_m", t: "20日均額(M)" },
   ]},
   { key: "stage3", label: "Stage 3 見頂派發", cols: [
-    ["ticker", "代碼 (TV圖表)"], ["name", "名稱"], ["close", "收盤價"], ["pct_chg", "漲跌幅%"],
-    ["stage_tag", "階段判定"], ["signals", "見頂 / 派發訊號"], ["cross_50", "50MA穿插(40日)"],
-    ["neckline", "頸線支撐參考"], ["dist_neckline", "距頸線%"], ["vol_ratio", "量比(50MA)"], ["turnover_m", "20日均額(M)"]
+    { k: "ticker", t: "代碼 (TV圖表)", link: true },
+    { k: "name", t: "名稱" },
+    { k: "close", t: "收盤價" },
+    { k: "pct_chg", t: "漲跌幅%", chg: true },
+    { k: "stage_tag", t: "階段警示" },
+    { k: "cross_50", t: "50MA穿插" },
+    { k: "neckline", t: "頸線參考" },
+    { k: "dist_neckline", t: "距頸線%" },
+    { k: "vol_ratio", t: "量比(50MA)" },
+    { k: "turnover_m", t: "20日均額(M)" },
+    { k: "signals", t: "派發訊號" },
   ]},
   { key: "risk", label: "50MA 風控 / 止盈", cols: [
-    ["ticker", "代碼 (TV圖表)"], ["name", "名稱"], ["close", "收盤價"], ["pct_chg", "漲跌幅%"],
-    ["ma50", "50日均線"], ["dist_ma50", "距50MA%"], ["vol_ratio", "量比(50MA)"],
-    ["turnover_m", "20日均額(M)"], ["signal", "風控訊號"]
-  ]}
+    { k: "ticker", t: "代碼 (TV圖表)", link: true },
+    { k: "name", t: "名稱" },
+    { k: "close", t: "收盤價" },
+    { k: "pct_chg", t: "漲跌幅%", chg: true },
+    { k: "ma50", t: "50MA" },
+    { k: "dist_ma50", t: "距50MA%" },
+    { k: "vol_ratio", t: "量比(50MA)" },
+    { k: "turnover_m", t: "20日均額(M)" },
+    { k: "signal", t: "風控訊號" },
+  ]},
+  { key: "all_stocks", label: "全部港股通總覽", cols: [
+    { k: "ticker", t: "代碼 (TV圖表)", link: true },
+    { k: "name", t: "名稱" },
+    { k: "close", t: "收盤價" },
+    { k: "pct_chg", t: "漲跌幅%", chg: true },
+    { k: "stage", t: "趨勢階段" },
+    { k: "dist_ma50", t: "距50MA%" },
+    { k: "atr_ext", t: "50MA ATR乖離" },
+    { k: "mrs", t: "MRS強度", chg: true },
+    { k: "vol_ratio", t: "量比(50MA)" },
+    { k: "resonance", t: "雙重共振" },
+    { k: "ccass_signal", t: "CCASS 訊號" },
+  ]},
 ];
 
-let activeKey = "stage2";
-let sortState = { col: null, asc: false };
+let activeTab = "stage2";
+let sortKey = null;
+let sortAsc = false;
 
-function fmtPct(v) {
-  const cls = v > 0 ? "up" : (v < 0 ? "down" : "");
-  const sign = v > 0 ? "+" : "";
-  return `<span class="${cls}">${sign}${v}%</span>`;
+function fmtChg(v) {
+  const n = Number(v);
+  if (Number.isNaN(n)) return v;
+  const cls = n > 0 ? "up" : (n < 0 ? "down" : "");
+  const sign = n > 0 ? "+" : "";
+  return `<span class="${cls}">${sign}${n.toFixed(2)}%</span>`;
 }
 
-function renderHeader() {
-  const b = DATA.benchmark, u = DATA.universe;
-  document.getElementById("metaInfo").innerText =
-    `行情日期：${DATA.trade_date} ｜ 更新：${DATA.updated_at} ｜ 名單源：${DATA.source_name}（達標流動股 ${u.liquid_count} / 有效資料 ${u.total_fetched} / 總名單 ${u.total_listed}）`;
+function renderMetaAndKpi() {
+  const u = DATA.universe || {};
+  const b = DATA.benchmark || {};
+  document.getElementById("metaInfo").textContent =
+    `行情日期：${DATA.trade_date} ｜ 更新：${DATA.updated_at} ｜ 名單源：${DATA.source_name}（流動股 ${u.liquid_count || 0} / 有效資料 ${u.total_fetched || 0} / 總名單 ${u.total_listed || 0}）｜ CCASS：${DATA.ccass_status || "未設定"}`;
 
-  const longTag = b.long_bull ? `<span class="badge badge-up">長牛 (200MA上行)</span>` : `<span class="badge badge-down">防守 (200MA偏弱)</span>`;
-  const shortTag = b.short_bull ? `<span class="badge badge-up">短多 (站上50MA)</span>` : `<span class="badge badge-warn">短線回調 (破50MA)</span>`;
-  const s3bCount = DATA.stage3.filter(x => x.stage_tag.includes("3B")).length;
+  const bCls = Number(b.pct_chg) >= 0 ? "up" : "down";
+  const bSign = Number(b.pct_chg) > 0 ? "+" : "";
+  const longBadge = b.long_bull ? `<span class="badge badge-up">多頭 (200MA之上)</span>` : `<span class="badge badge-down">防守 (200MA之下)</span>`;
+  const shortBadge = b.short_bull ? `<span class="badge badge-up">短線偏強 (站上50MA)</span>` : `<span class="badge badge-warn">短期回調 (破50MA)</span>`;
 
   document.getElementById("kpiGrid").innerHTML = `
     <div class="card">
-      <div class="card-label">${b.label} (${b.symbol})</div>
-      <div class="card-val">${b.close} <span style="font-size:0.95rem">${fmtPct(b.pct_chg)}</span></div>
-      <div class="card-sub">${longTag} ${shortTag}</div>
+      <div class="card-label">${b.label || "基準"} (${b.symbol || "2800.HK"})</div>
+      <div class="card-val ${bCls}">${Number(b.close).toFixed(2)} ${bSign}${Number(b.pct_chg).toFixed(2)}%</div>
+      <div class="card-sub">${longBadge} ${shortBadge}</div>
     </div>
     <div class="card">
       <div class="card-label">全量港股通市場廣度</div>
-      <div class="card-val ${u.breadth_ma50 >= 50 ? 'up' : 'down'}">${u.breadth_ma50}%</div>
-      <div class="card-sub">站上 50MA 佔比 ｜ 站上 200MA：${u.breadth_ma200}%</div>
+      <div class="card-val">${u.breadth_ma50 ?? 0}%</div>
+      <div class="card-sub">站上 50MA 佔比 ｜ 站上 200MA：${u.breadth_ma200 ?? 0}%</div>
     </div>
     <div class="card">
       <div class="card-label">多頭與超跌機會</div>
-      <div class="card-val up">${DATA.stage2.length + DATA.gap_watch.length} <span style="font-size:0.95rem" class="warn">/ 4B- ${DATA.stage4b.length}</span></div>
-      <div class="card-sub">Stage 2 突破 ${DATA.stage2.length} ｜ 缺口觀察 ${DATA.gap_watch.length}</div>
+      <div class="card-val">${(DATA.stage2 || []).length} / ${(DATA.stage4b || []).length}</div>
+      <div class="card-sub">Stage 2 突破 ${(DATA.stage2 || []).length} ｜ 缺口觀察 ${(DATA.gap_watch || []).length}</div>
     </div>
     <div class="card">
       <div class="card-label">見頂派發 / 50MA 風控</div>
-      <div class="card-val down">${DATA.stage3.length} <span style="font-size:0.95rem" class="warn">/ 風控 ${DATA.risk.length}</span></div>
-      <div class="card-sub">Stage 3B 高危 ${s3bCount} ｜ 3A 警戒 ${DATA.stage3.length - s3bCount}</div>
+      <div class="card-val warn">${(DATA.stage3 || []).length} / ${(DATA.risk || []).length}</div>
+      <div class="card-sub">全量追蹤：${(DATA.all_stocks || []).length} 檔港股通</div>
     </div>
   `;
 }
 
 function renderTabs() {
-  document.getElementById("tabs").innerHTML = TABS.map(t => `
-    <button class="tab-btn ${t.key === activeKey ? 'active' : ''}" onclick="switchTab('${t.key}')">
-      ${t.label} (${DATA[t.key].length})
-    </button>
-  `).join("");
-}
-
-function switchTab(k) {
-  activeKey = k;
-  sortState = { col: null, asc: false };
-  renderTabs();
-  renderTable();
-}
-
-function sortBy(col) {
-  if (sortState.col === col) sortState.asc = !sortState.asc;
-  else { sortState.col = col; sortState.asc = false; }
-  renderTable();
+  const tabsEl = document.getElementById("tabs");
+  tabsEl.innerHTML = TAB_DEFS.map(t => {
+    const cnt = (DATA[t.key] || []).length;
+    const act = t.key === activeTab ? "active" : "";
+    return `<button class="tab-btn ${act}" data-key="${t.key}">${t.label} (${cnt})</button>`;
+  }).join("");
+  tabsEl.querySelectorAll(".tab-btn").forEach(btn => {
+    btn.addEventListener("click", () => {
+      activeTab = btn.dataset.key;
+      sortKey = null;
+      renderTabs();
+      renderTable();
+    });
+  });
 }
 
 function renderTable() {
-  const tab = TABS.find(t => t.key === activeKey);
-  const q = document.getElementById("searchInput").value.trim().toLowerCase();
-  let rows = DATA[activeKey].filter(r =>
-    !q
-    || r.ticker.toLowerCase().includes(q)
-    || (r.name && r.name.toLowerCase().includes(q))
-    || (r.signals && r.signals.toLowerCase().includes(q))
-    || (r.signal && r.signal.toLowerCase().includes(q))
-    || (r.stage_tag && r.stage_tag.toLowerCase().includes(q))
-  );
+  const def = TAB_DEFS.find(t => t.key === activeTab) || TAB_DEFS[0];
+  const q = (document.getElementById("searchInput").value || "").trim().toLowerCase();
+  const ccassOnly = document.getElementById("ccassOnly").checked;
+  let rows = [...(DATA[def.key] || [])];
 
-  if (sortState.col) {
-    const col = sortState.col, dir = sortState.asc ? 1 : -1;
-    rows = [...rows].sort((a, b) => {
-      const va = a[col], vb = b[col];
-      if (typeof va === "number" && typeof vb === "number") return (va - vb) * dir;
-      return String(va).localeCompare(String(vb), "zh-HK") * dir;
+  if (ccassOnly) {
+    rows = rows.filter(r => Boolean(r.ccass_hidden));
+  }
+  if (q) {
+    rows = rows.filter(r =>
+      Object.values(r).some(v => String(v ?? "").toLowerCase().includes(q))
+    );
+  }
+  if (sortKey) {
+    rows.sort((a, b) => {
+      const va = a[sortKey], vb = b[sortKey];
+      const na = Number(va), nb = Number(vb);
+      let cmp = (!Number.isNaN(na) && !Number.isNaN(nb))
+        ? (na - nb)
+        : String(va ?? "").localeCompare(String(vb ?? ""), "zh-HK");
+      return sortAsc ? cmp : -cmp;
     });
   }
 
-  const thead = `<thead><tr>${tab.cols.map(([k, label]) => {
-    const arrow = sortState.col === k ? (sortState.asc ? " ▲" : " ▼") : "";
-    return `<th onclick="sortBy('${k}')">${label}${arrow}</th>`;
-  }).join("")}</tr></thead>`;
+  const theadRow = document.getElementById("theadRow");
+  theadRow.innerHTML = def.cols.map(c => {
+    const arrow = sortKey === c.k ? (sortAsc ? " ↑" : " ↓") : "";
+    return `<th data-k="${c.k}">${c.t}${arrow}</th>`;
+  }).join("");
+  theadRow.querySelectorAll("th").forEach(th => {
+    th.addEventListener("click", () => {
+      const k = th.dataset.k;
+      if (sortKey === k) sortAsc = !sortAsc;
+      else { sortKey = k; sortAsc = false; }
+      renderTable();
+    });
+  });
 
+  const tbody = document.getElementById("tbodyRows");
+  const emptyBox = document.getElementById("emptyBox");
   if (!rows.length) {
-    document.getElementById("dataTable").innerHTML =
-      thead + `<tbody><tr><td colspan="${tab.cols.length}" class="empty">當日暫無符合條件的標的</td></tr></tbody>`;
+    tbody.innerHTML = "";
+    emptyBox.style.display = "block";
     return;
   }
+  emptyBox.style.display = "none";
 
-  const tbody = rows.map(r => `<tr>${tab.cols.map(([k]) => {
-    const val = r[k];
-    if (k === "ticker") return `<td><a class="ticker-link" href="${r.url}" target="_blank" rel="noopener">${val}</a></td>`;
-    if (k === "pct_chg" || k === "dist_ma50" || k === "dist_neckline") return `<td>${fmtPct(val)}</td>`;
-    if (k === "mrs") return `<td class="${val >= 0 ? 'up' : 'down'}">${val}</td>`;
-    if (k === "type" || k === "status") return `<td><span class="badge badge-up">${val}</span></td>`;
-    if (k === "stage_tag") return `<td><span class="badge ${val.includes('3B') ? 'badge-down' : 'badge-warn'}">${val}</span></td>`;
-    if (k === "signals") return `<td><span class="badge ${val.includes('島形') || val.includes('3B') ? 'badge-down' : 'badge-warn'}">${val}</span></td>`;
-    if (k === "signal") return `<td><span class="badge ${val.includes('清倉') || val.includes('離場') ? 'badge-down' : 'badge-warn'}">${val}</span></td>`;
-    return `<td>${val}</td>`;
-  }).join("")}</tr>`).join("");
-
-  document.getElementById("dataTable").innerHTML = thead + `<tbody>${tbody}</tbody>`;
+  tbody.innerHTML = rows.map(r => {
+    const cells = def.cols.map(c => {
+      const val = r[c.k];
+      if (c.link) {
+        const badge = r.ccass_hidden ? ` <span class="badge badge-warn">CCASS吸籌</span>` : "";
+        return `<td><a class="ticker-link" href="${r.url}" target="_blank" rel="noopener">${val}</a>${badge}</td>`;
+      }
+      if (c.chg) return `<td>${fmtChg(val)}</td>`;
+      return `<td>${val ?? ""}</td>`;
+    }).join("");
+    return `<tr>${cells}</tr>`;
+  }).join("");
 }
 
 document.getElementById("searchInput").addEventListener("input", renderTable);
-renderHeader(); renderTabs(); renderTable();
+document.getElementById("ccassOnly").addEventListener("change", renderTable);
+
+renderMetaAndKpi();
+renderTabs();
+renderTable();
 </script>
 </body>
 </html>
 """
 
 
-def build_dashboard(payload: dict):
+def build_dashboard(result: dict) -> None:
     os.makedirs(DOCS_DIR, exist_ok=True)
-    json_str = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
-    html = HTML_TEMPLATE.replace("__DATA_JSON__", json_str)
+    payload = json.dumps(result, ensure_ascii=False).replace("</", "<\\/")
+    html = HTML_TEMPLATE.replace("__DATA_JSON__", payload)
     out_path = os.path.join(DOCS_DIR, "index.html")
     with open(out_path, "w", encoding="utf-8") as f:
         f.write(html)
-    print(f"[完成] 互動式看板已生成：{out_path}")
+    print(f"[輸出] 已生成看板：{out_path}")
 
 
 if __name__ == "__main__":
-    scan_data = run_scan()
-    build_dashboard(scan_data)
+    scan_result = run_scan()
+    build_dashboard(scan_result)
